@@ -2563,6 +2563,11 @@ def resolve_expert_params_mapping_fast(
     expert_id = int(matches[0].group(1))
     if not 0 <= expert_id < num_experts:
         return None
+    # Leading zeros ("experts.007."): the canonical weight_name
+    # "experts.7." would not be a substring of the original name, so the
+    # linear scan cannot match it. Fall back rather than diverge.
+    if matches[0].group(1) != str(expert_id):
+        return None
     proj = matches[0].group(2)
     param_prefix, shard_id = _EXPERT_PROJ_TO_PARAM[proj]
     weight_name = f"experts.{expert_id}.{proj}."

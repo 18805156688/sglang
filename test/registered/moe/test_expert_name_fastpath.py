@@ -195,6 +195,10 @@ ALL_EXPERT_PARAMS = [
     # ambiguous name with two candidate expert substrings: fast path must
     # decline and fall back to the reference (expert_id-ordered) scan
     "model.layers.5.mlp.experts.3.down_proj.x.experts.2.gate_proj.weight",
+    # leading zeros: regex matches but the canonical "experts.7." substring
+    # is absent, so the reference scan misses and takes the generic path;
+    # the fast path must decline (no KeyError).
+    "model.layers.5.mlp.experts.007.gate_proj.weight",
     # expert-like but not followed by a dot (regex must not match)
     "model.layers.5.mlp.experts.2.gate_proj_weight",
     "model.layers.5.experts2.gate_proj.weight",
