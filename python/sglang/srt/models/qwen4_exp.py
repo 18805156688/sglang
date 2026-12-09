@@ -2,6 +2,7 @@
 
 import math
 import os
+import re
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
@@ -2517,6 +2518,57 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
         return model_output
 
 
+# ---------------------------------------------------------------------------
+# Fast path for per-expert checkpoint names during weight loading.
+#
+# FusedMoE.make_expert_params_mapping() emits one entry per (expert_id, shard)
+# and the reference resolution is a linear scan over all entries
+# (`if weight_name not in name: continue`). On large MoE checkpoints this runs
+# once per expert tensor (>=78us/tensor measured on a desktop CPU: ~295k names
+# in ~23s), dominating load-time CPU. The mapping entries are exactly of the
+# form "experts.<expert_id>.<gate_proj|down_proj|up_proj>.", so a single regex
+# extract plus a tiny dict resolves the same entry in O(1).
+# ---------------------------------------------------------------------------
+
+# Matches any substring that could be an expert_params_mapping weight_name.
+_EXPERT_CKPT_NAME_RE = re.compile(r"experts\.(\d+)\.(gate_proj|down_proj|up_proj)\.")
+# proj name -> (param prefix, shard_id), mirroring
+# FusedMoE.make_expert_params_mapping.
+_EXPERT_PROJ_TO_PARAM = {
+    "gate_proj": ("experts.w13_", "w1"),
+    "down_proj": ("experts.w2_", "w2"),
+    "up_proj": ("experts.w13_", "w3"),
+}
+
+
+def resolve_expert_params_mapping_fast(
+    name: str, num_experts: int
+) -> Optional[Tuple[str, str, int, str]]:
+    """O(1) resolution of the expert_params_mapping entry for ``name``.
+
+    Returns the same ``(param_name, weight_name, expert_id, shard_id)`` tuple
+    the linear scan over ``FusedMoE.make_expert_params_mapping(...)`` would
+    pick, or ``None`` when the caller must fall back to the linear scan
+    (including: no expert name, out-of-range expert_id, or an ambiguous name
+    with multiple candidate matches, where ordering differences between a
+    leftmost regex match and the mapping's (expert_id, shard) iteration order
+    could diverge from the reference behavior).
+    """
+    matches = list(_EXPERT_CKPT_NAME_RE.finditer(name))
+    # Exactly one candidate and an in-range expert id: the linear scan is
+    # guaranteed to resolve to this entry (mapping weight_names have exactly
+    # this shape, and no other entry can be a substring of ``name``).
+    if len(matches) != 1:
+        return None
+    expert_id = int(matches[0].group(1))
+    if not 0 <= expert_id < num_experts:
+        return None
+    proj = matches[0].group(2)
+    param_prefix, shard_id = _EXPERT_PROJ_TO_PARAM[proj]
+    weight_name = f"experts.{expert_id}.{proj}."
+    return (param_prefix, weight_name, expert_id, shard_id)
+
+
 class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
@@ -2888,84 +2940,122 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     if is_fused_expert
                     else expert_params_mapping
                 )
-                for mapping in current_expert_params_mapping:
-                    param_name, weight_name, expert_id, shard_id = mapping
-                    if weight_name not in name:
-                        continue
-                    if "visual" in name or self.config.encoder_only:
-                        continue
+                # O(1) fast path for the plain (non-fused) per-expert mapping:
+                # resolve the matching entry directly instead of scanning all
+                # num_experts * 3 entries. Falls back to the reference linear
+                # scan below for anything not provably equivalent (visual /
+                # encoder-only names, fused experts, out-of-range or ambiguous
+                # expert ids), so behavior is identical in every other case.
+                fast_mapping = (
+                    None
+                    if (
+                        is_fused_expert
+                        or not current_expert_params_mapping
+                        or "visual" in name
+                        or self.config.encoder_only
+                    )
+                    else resolve_expert_params_mapping_fast(
+                        name, num_experts + num_fused_shared_experts
+                    )
+                )
+                if fast_mapping is not None:
+                    param_name, weight_name, expert_id, shard_id = fast_mapping
                     is_expert_weight = True
                     mapped_name = name.replace(weight_name, param_name)
-                    if is_fused_expert:
-                        if "experts.gate_up_proj" in name:
-                            gate_weight, up_weight = loaded_weight.chunk(2, dim=-2)
-                            if not load_fused_expert_weights(
-                                mapped_name,
-                                params_dict,
-                                gate_weight,
-                                "w1",
-                                num_experts,
-                            ):
-                                raise KeyError(f"Parameter {mapped_name} not found")
-                            if not load_fused_expert_weights(
-                                mapped_name,
-                                params_dict,
-                                up_weight,
-                                "w3",
-                                num_experts,
-                            ):
-                                raise KeyError(f"Parameter {mapped_name} not found")
-                        else:
-                            if not load_fused_expert_weights(
-                                mapped_name,
-                                params_dict,
-                                loaded_weight,
-                                shard_id,
-                                num_experts,
-                            ):
-                                raise KeyError(f"Parameter {mapped_name} not found")
-                    else:
-                        if (
-                            mapped_name.endswith(ignore_suffixes)
-                            and mapped_name not in params_dict
-                        ):
-                            continue
-                        param = params_dict[mapped_name]
-                        weight_loader = param.weight_loader
-                        weight_loader(
-                            param,
-                            loaded_weight,
-                            mapped_name,
-                            shard_id=shard_id,
-                            expert_id=expert_id,
-                        )
+                    if (
+                        mapped_name.endswith(ignore_suffixes)
+                        and mapped_name not in params_dict
+                    ):
+                        continue
+                    param = params_dict[mapped_name]
+                    weight_loader = param.weight_loader
+                    weight_loader(
+                        param,
+                        loaded_weight,
+                        mapped_name,
+                        shard_id=shard_id,
+                        expert_id=expert_id,
+                    )
                     name = mapped_name
-                    break
                 else:
-                    if is_expert_weight:
-                        continue
-                    if "visual" in name:
-                        name = name.replace("attn.qkv.", "attn.qkv_proj.")
-                        name = name.replace("model.visual.", "visual.")
-                    if name.endswith(ignore_suffixes) and name not in params_dict:
-                        continue
-                    if name.endswith("_scale") and name not in params_dict:
-                        assert abs(loaded_weight.item() - 1.0) < 1e-6, (
-                            f"Expected 1.0, got {loaded_weight.item()} in skipped {name}"
-                        )
-                        continue
-                    if name in params_dict:
-                        param = params_dict[name]
-                        weight_loader = getattr(
-                            param, "weight_loader", default_weight_loader
-                        )
-                        weight_loader(param, loaded_weight)
+                    for mapping in current_expert_params_mapping:
+                        param_name, weight_name, expert_id, shard_id = mapping
+                        if weight_name not in name:
+                            continue
+                        if "visual" in name or self.config.encoder_only:
+                            continue
+                        is_expert_weight = True
+                        mapped_name = name.replace(weight_name, param_name)
+                        if is_fused_expert:
+                            if "experts.gate_up_proj" in name:
+                                gate_weight, up_weight = loaded_weight.chunk(2, dim=-2)
+                                if not load_fused_expert_weights(
+                                    mapped_name,
+                                    params_dict,
+                                    gate_weight,
+                                    "w1",
+                                    num_experts,
+                                ):
+                                    raise KeyError(f"Parameter {mapped_name} not found")
+                                if not load_fused_expert_weights(
+                                    mapped_name,
+                                    params_dict,
+                                    up_weight,
+                                    "w3",
+                                    num_experts,
+                                ):
+                                    raise KeyError(f"Parameter {mapped_name} not found")
+                            else:
+                                if not load_fused_expert_weights(
+                                    mapped_name,
+                                    params_dict,
+                                    loaded_weight,
+                                    shard_id,
+                                    num_experts,
+                                ):
+                                    raise KeyError(f"Parameter {mapped_name} not found")
+                        else:
+                            if (
+                                mapped_name.endswith(ignore_suffixes)
+                                and mapped_name not in params_dict
+                            ):
+                                continue
+                            param = params_dict[mapped_name]
+                            weight_loader = param.weight_loader
+                            weight_loader(
+                                param,
+                                loaded_weight,
+                                mapped_name,
+                                shard_id=shard_id,
+                                expert_id=expert_id,
+                            )
+                        name = mapped_name
+                        break
                     else:
-                        logger.warning(
-                            "Parameter %s not found while loading Qwen4-Exp VL weights",
-                            name,
-                        )
-                        continue
+                        if is_expert_weight:
+                            continue
+                        if "visual" in name:
+                            name = name.replace("attn.qkv.", "attn.qkv_proj.")
+                            name = name.replace("model.visual.", "visual.")
+                        if name.endswith(ignore_suffixes) and name not in params_dict:
+                            continue
+                        if name.endswith("_scale") and name not in params_dict:
+                            assert (
+                                abs(loaded_weight.item() - 1.0) < 1e-6
+                            ), f"Expected 1.0, got {loaded_weight.item()} in skipped {name}"
+                            continue
+                        if name in params_dict:
+                            param = params_dict[name]
+                            weight_loader = getattr(
+                                param, "weight_loader", default_weight_loader
+                            )
+                            weight_loader(param, loaded_weight)
+                        else:
+                            logger.warning(
+                                "Parameter %s not found while loading Qwen4-Exp VL weights",
+                                name,
+                            )
+                            continue
             loaded_params.add(name)
 
         loaded_params.update(loaded_buffers)
