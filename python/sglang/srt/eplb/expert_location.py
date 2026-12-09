@@ -359,6 +359,9 @@ class ExpertLocationMetadata:
         ]:
             assert getattr(self, field) == getattr(other, field)
 
+        # Drop the loader cache before any tensor is rewritten below.
+        self._logical_to_all_physical_cache.clear()
+
         for field in [
             "physical_to_logical_map",
             "physical_to_logical_map_cpu",
@@ -378,8 +381,6 @@ class ExpertLocationMetadata:
                 mask_update = mask_update.to(self_field.device, non_blocking=True)
                 self_field[...] = torch.where(mask_update, other_field, self_field)
 
-        # physical_to_logical_map_cpu was rewritten: drop the loader cache.
-        self._logical_to_all_physical_cache.clear()
         self._refresh_mega_gate_maps()
 
     def _refresh_mega_gate_maps(self) -> None:
