@@ -93,6 +93,11 @@ class ExpertLocationMetadata:
     logical_to_rank_dispatch_physical_map: Optional[torch.Tensor]
     # dispatch algorithm -> int32 (map, replica count), built on first use by mega_gate_maps
     _mega_gate_maps: dict = field(default_factory=dict, init=False, repr=False)
+    # (layer_id, logical_expert_id) -> tuple of physical expert ids.
+    # Cleared by update()/adopt_scaled_in_place() when the layout changes.
+    _logical_to_all_physical_cache: dict = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     # -------------------------------- properties ------------------------------------
 
@@ -373,6 +378,8 @@ class ExpertLocationMetadata:
                 mask_update = mask_update.to(self_field.device, non_blocking=True)
                 self_field[...] = torch.where(mask_update, other_field, self_field)
 
+        # physical_to_logical_map_cpu was rewritten: drop the loader cache.
+        self._logical_to_all_physical_cache.clear()
         self._refresh_mega_gate_maps()
 
     def _refresh_mega_gate_maps(self) -> None:
@@ -405,6 +412,8 @@ class ExpertLocationMetadata:
         self.physical_to_logical_map = other.physical_to_logical_map
         self.physical_to_logical_map_cpu = other.physical_to_logical_map_cpu
         self.ep_size = other.ep_size
+        # The CPU map was rebound to a new layout: drop the loader cache.
+        self._logical_to_all_physical_cache.clear()
         # MegaGate's cached int32 copies are not aliases; graphs replay them too.
         self._refresh_mega_gate_maps()
 
@@ -467,7 +476,23 @@ class ExpertLocationMetadata:
             )
         # Every replica on every rank: logical_to_all_physical_map may narrow the
         # dispatch candidates to one replica, but the loaders must fill every slot.
-        return (cpu_map[layer_id] == logical_expert_id).nonzero().flatten().tolist()
+        # This is called once per expert tensor during weight loading (~hundreds of
+        # thousands of times on large MoE checkpoints), and py-spy sampling of a
+        # 512-expert x 48-layer NVFP4 checkpoint attributed ~21% of loader samples
+        # to the full-row compare + nonzero below, even though the result is static
+        # for the whole load. Cache per (layer_id, logical_expert_id); the cache is
+        # invalidated by update()/adopt_scaled_in_place() which are the only paths
+        # that rewrite physical_to_logical_map_cpu (EPLB rebalancing, elastic EP).
+        key = (layer_id, logical_expert_id)
+        cached = self._logical_to_all_physical_cache.get(key)
+        if cached is not None:
+            # Fresh list: callers may pass it through list-returning helpers.
+            return list(cached)
+        result = tuple(
+            (cpu_map[layer_id] == logical_expert_id).nonzero().flatten().tolist()
+        )
+        self._logical_to_all_physical_cache[key] = result
+        return list(result)
 
 
 def format_expert_location_layout(
